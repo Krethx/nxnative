@@ -8457,7 +8457,7 @@ static int tex_storage_ok(const tex_t *t, int unc) {
     // A sparse layout in an ordinary CPU-visible pool has its backing bytes in place. Borderlands 3 fills these heightmaps before Initialize,
     // so dirty tracking alone cannot distinguish them from an older GPU alias. Use the same ownership check as for other uncompressed textures.
     uint32_t excluded = NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
-    if (!unc || !DM_GAME_TEX_DIRTY_UPLOAD) excluded |= NVN_TEXTURE_FLAGS_SPARSE;
+    if (!unc) excluded |= NVN_TEXTURE_FLAGS_SPARSE;
     // IMAGE only matters for an uncompressed texture: shaders cannot write a block-compressed one. Pokopia gives nearly every texture IMAGE (flags 0x4), its icons BC1 / BC7 in a
     // CPU_UNCACHED pool; left to the one-time fill, a new icon over reused storage got the previous icon's picture from the sharing table (xFractals/pokopia-native issue #1)
     return !((t->d.flags & excluded) || ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !fmt_compressed(t->d.format)));
@@ -8499,33 +8499,28 @@ static int tex_cpu_content(const tex_t *t) {
 // whatever the GPU wrote: it cannot be rendered into, and GPU copies into it while registered are written into its storage too (tex_storage_dst), as are a compressed-alias pair's
 // copies of what its alias was written with (bcp_after_to, an image store's too), so a GPU-written span over it does not make its storage stale (Tears of the Kingdom's BC4 atlas and
 // ASTC arrays). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
-static int tex_cpu_rewrite_or_flush(const tex_t *t, int require_flush_ok) {
+static int tex_cpu_rewrite_or_flush(const tex_t *t) {
     int unc = tex_unc(t);
     if (tex_storage_ok(t, unc)) {
         if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return MTL_REWRITE_GPU_NOW;
-        if (require_flush_ok && !tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_GPU_NOW;
+        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
         mtl_tex_cpu_written(t);
         if (unc) {
             cpu_unc_take(t);
         }
         return MTL_REWRITE_UPLOADED;
     }
-    if (require_flush_ok) {
-        if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
-            return MTL_REWRITE_GPU;
-        int gpu_owned = mtl_tex_gpu_owned(t->serial);
-        if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
-            return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
-        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_GPU_NOW;
-        mtl_tex_cpu_written(t);
-        return MTL_REWRITE_UPLOADED;
-    }
-    if (mtl_tex_gpu_owned(t->serial)) return MTL_REWRITE_GPU;
+    if (unc && (fmt_depth(t->d.format) || (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE))))
+        return MTL_REWRITE_GPU;
+    int gpu_owned = mtl_tex_gpu_owned(t->serial);
+    if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
+        return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
+    if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
     mtl_tex_cpu_written(t);
     return MTL_REWRITE_UPLOADED;
 }
-int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 0); }
-int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 1); }
+int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
+int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
 // WriteTexels wrote a linear texture's storage (hle_nvn.c write_texels). One a view on its pool's buffer can take (linear_fit) is that view, which reads the storage itself: made
 // CPU-written, it would become an upload of the whole texture at each write. Any other is taken from its storage, as tex_mtl_ takes one at its first use (linear_storage_ok), and one the
 // GPU may render or store into becomes a GPU texture again at the GPU's next write there (cpu_unc_drop)
@@ -10223,7 +10218,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         }
     }
     id have = (!off && g_pool_walk) ? (__bridge id)own_peek_ref(t->serial) : tex_get(t->serial);
-    if (!packaged && !have && DM_GAME_TEX_DIRTY_UPLOAD && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
+    if (!packaged && !have && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
     if (!packaged && !have && on_sub_thread() && tex_cpu_content(t)) { mtl_tex_cpu_written(t); packaged = 1; }   // storage the CPU wrote before its first use (tex_cpu_content)
     if (!packaged && !have && on_sub_thread() && linear_storage_ok(t)) {   // a linear texture no view on its buffer can take (iOS wants 64-byte rows; Axiom Verge's 8x8 RGBA8 linear textures have 32): uploaded, and again after CPU writes
         uint32_t pf; void *mb; uint64_t mo; size_t row;
@@ -17143,6 +17138,10 @@ static int arch_is_indexed(id<MTL4Archive> a) { return a && objc_getAssociatedOb
 static NSArray<id<MTL4Archive>> *g_arch_ixf, *g_arch_run;
 static NSMutableSet<NSString *> *g_arch_opened;
 static _Atomic uint64_t g_arch_asks;
+// Per-path archive hit breakdown across render, compute, and mesh lookups (arch_lookup_ex -> mtl_pso_line; #4007):
+// comp = g_comp4+lookupArchives hits; unopen = direct MTL4Archive hits on verified archives not yet warmed (opened == 0);
+// dir = other direct MTL4Archive hits (first compat probe, gone/unindexed archives, or lookupArchives fallback).
+static _Atomic uint64_t g_arch_hit_comp_n, g_arch_hit_comp_ns, g_arch_hit_unopen_n, g_arch_hit_unopen_ns, g_arch_hit_dir_n, g_arch_hit_dir_ns;
 // The device's archive files opened at start, with how many pipelines were taken from each (arch_lookup, all threads): arch_sweep moves out those none was taken from once every
 // pipeline a start can want was asked for. A pipeline's key covers its libraries' bytes, so a chain change, a profile edit or a host change that alters a library or a descriptor
 // leaves the old pipelines where no lookup reaches them, and before this nothing removed them: Ocarina of Time's archive held about 33,700 indexed pipelines against a prewarm of
@@ -17404,20 +17403,40 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
         ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
         int st = c ? atomic_load_explicit(&c->state, memory_order_acquire) : 0;
         if (st < 0) return nil;
-        int fast = ARCH_FAST_NO;
+        int fast = ARCH_FAST_NO, unopened = 0;
         if (st == 1 && g_comp4) {
             // An archive's first lookupArchives call runs AGX::Metal4To3ConversionUtility::convertBinaryArchives
             // (~0.3-0.6 ms/MB; 3.4-3.7 s on Ocarina's 4.4 GB bundled archive even on internal SSD; #4007).
-            // Never stall the submit thread on that one-time conversion: kick it on a background queue and
-            // serve this lookup directly via MTL4Archive until opened == 1.
-            if (on_sub_thread() && !atomic_load_explicit(&c->opened, memory_order_acquire))
+            // Never stall any runtime lookup thread (submit thread or background pso_bg_look / hybrid worker holding
+            // PbaseBuild) on that one-time conversion: kick warmup on a background queue and serve directly via
+            // MTL4Archive until opened == 1. Offline g_pre_tool disables arch_warm_kick and uses lookupArchives directly.
+            if (!g_pre_tool && !atomic_load_explicit(&c->opened, memory_order_acquire)) {
+                unopened = 1;
                 arch_warm_kick(named, c, 1);
-            else
+            } else {
                 fast = arch_fast_begin(c);
+            }
         }
-        id ps = fast != ARCH_FAST_NO ? ask_comp(named) : nil;
-        if (fast != ARCH_FAST_NO) arch_fast_end(c, fast, ps != nil);
-        if (!ps) ps = ask(named);
+        id ps = nil;
+        if (fast != ARCH_FAST_NO) {
+            uint64_t t0 = bp_now();
+            ps = ask_comp(named);
+            uint64_t dt = bp_now() - t0;
+            arch_fast_end(c, fast, ps != nil);
+            if (ps) {
+                atomic_fetch_add_explicit(&g_arch_hit_comp_n, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_arch_hit_comp_ns, dt, memory_order_relaxed);
+            }
+        }
+        if (!ps) {
+            uint64_t t0 = bp_now();
+            ps = ask(named);
+            uint64_t dt = bp_now() - t0;
+            if (ps) {
+                atomic_fetch_add_explicit(unopened ? &g_arch_hit_unopen_n : &g_arch_hit_dir_n, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(unopened ? &g_arch_hit_unopen_ns : &g_arch_hit_dir_ns, dt, memory_order_relaxed);
+            }
+        }
         if (c) {
             if (ps) { if (st == 0) arch_compat_mark_ok(c); }
             else if (st == 0 && prepped > 0) { int z = 0; atomic_compare_exchange_strong_explicit(&c->state, &z, -1, memory_order_acq_rel, memory_order_acquire); }
@@ -17429,8 +17448,26 @@ static id arch_lookup_ex(MTL4PipelineDescriptor *d, int plain, int *from_run, in
         return ps;
     }
     uint8_t want_kind = compute ? ARCH_KIND_COMPUTE : ARCH_KIND_RENDER;
-    if (!plain) for (id<MTL4Archive> a in g_arch4p) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) { if (from_bundle) *from_bundle = arch_is_bundle(a); return ps; } }
-    for (id<MTL4Archive> a in g_arch4) { if (!arch_has_kind(a, want_kind)) continue; id ps = ask(a); if (ps) { if (from_run) *from_run = arch_compact_takes(a); return ps; } }
+    if (!plain) for (id<MTL4Archive> a in g_arch4p) {
+        if (!arch_has_kind(a, want_kind)) continue;
+        uint64_t t0 = bp_now(); id ps = ask(a);
+        if (ps) {
+            atomic_fetch_add_explicit(&g_arch_hit_dir_n, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_arch_hit_dir_ns, bp_now() - t0, memory_order_relaxed);
+            if (from_bundle) *from_bundle = arch_is_bundle(a);
+            return ps;
+        }
+    }
+    for (id<MTL4Archive> a in g_arch4) {
+        if (!arch_has_kind(a, want_kind)) continue;
+        uint64_t t0 = bp_now(); id ps = ask(a);
+        if (ps) {
+            atomic_fetch_add_explicit(&g_arch_hit_dir_n, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_arch_hit_dir_ns, bp_now() - t0, memory_order_relaxed);
+            if (from_run) *from_run = arch_compact_takes(a);
+            return ps;
+        }
+    }
     return nil;
 }
 static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) { return arch_lookup_ex(d, plain, from_run, NULL); }
@@ -19511,13 +19548,17 @@ static void demand_record(const pso_key *k, NvShader *vs, NvShader *fs) {
     pso_record("R\t%s\n", shex);
     pso_user_record("R\t%s\n", shex);
 }
-// The build a hybrid draw asked for while it draws with its stand-in: outside the speculative limit, on pp_bg_queue
-static int pso_pend_demand(const pso_key *k, NvShader *vs, NvShader *fs) {
-    if (hm_get_id(&g_pso, k)) return 0;
+// The build a hybrid draw or probe-frame marking draw asked for: outside the speculative limit, on pp_bg_queue
+static int pso_pend_demand_d(const pso_key *k, MTLRenderPipelineDescriptor *d, NvShader *fs) {
+    if (!d) return 0;
     pthread_mutex_lock(&g_pp_mu); uint32_t gen = 0; int slot = pso_pend_slot(k, 0, &gen); pthread_mutex_unlock(&g_pp_mu);
     if (slot < 0) return 0;
-    pso_pend_start(slot, gen, pso_desc(k, vs, fs, nil, 0), pso_off(k, fs, 0), pp_bg_queue());
+    pso_pend_start(slot, gen, d, pso_off(k, fs, 0), pp_bg_queue());
     return 1;
+}
+static int pso_pend_demand(const pso_key *k, NvShader *vs, NvShader *fs) {
+    if (hm_get_id(&g_pso, k)) return 0;
+    return pso_pend_demand_d(k, pso_desc(k, vs, fs, nil, 0), fs);
 }
 // Called by the submit thread: a build in the table is taken (waited for while its worker runs it; made here at once while it is still queued, so a draw that waits waits for its
 // own pipeline alone, not for the builds queued before it: Breath of the Wild's cold start waited 0.5-0.9 s for one pipeline behind a burst); nil when it is not in the table
@@ -19616,11 +19657,22 @@ void mtl_pso_line(char *o, size_t n) {
     // A background admission may also finish between independent loads: snapshot
     // all three together so in-flight cannot underflow from mixed instants.
     pthread_mutex_lock(&g_pp_mu); uint64_t kicked = g_pp_kicked, done = g_pp_done_n, stolen = g_pp_stolen; pthread_mutex_unlock(&g_pp_mu);
-    static uint64_t p[22]; uint64_t v[22] = {g_bp_pso_ns, g_bp_lib_ns, g_pt_hit_n, g_pt_hit_ns, g_pt_miss_n, g_pt_miss_ns, g_pb_spec, g_pt_spec_ns, g_pb_built, g_pt_comp_ns, g_pt_pred_n, g_pt_pred_ns, g_hy_draws, g_hy_made, kicked, done, stolen, g_hy_none, g_pp_admit, g_bgl_n, g_bgl_found, g_bgl_ns};
-    uint64_t d[22]; for (int i = 0; i < 22; i++) d[i] = v[i] - p[i];
-    snprintf(o, n, "on the submit thread pipelines %.1f ms, shader libraries %.1f ms, predictions %llu / %.1f ms (builds admitted %llu); all threads: archive lookups found %llu / %.1f ms, found none %llu / %.1f ms, "
+    static uint64_t p[28];
+    uint64_t v[28] = {
+        g_bp_pso_ns, g_bp_lib_ns, g_pt_hit_n, g_pt_hit_ns, g_pt_miss_n, g_pt_miss_ns, g_pb_spec, g_pt_spec_ns, g_pb_built, g_pt_comp_ns,
+        g_pt_pred_n, g_pt_pred_ns, g_hy_draws, g_hy_made, kicked, done, stolen, g_hy_none, g_pp_admit, g_bgl_n, g_bgl_found, g_bgl_ns,
+        atomic_load_explicit(&g_arch_hit_comp_n, memory_order_relaxed), atomic_load_explicit(&g_arch_hit_comp_ns, memory_order_relaxed),
+        atomic_load_explicit(&g_arch_hit_unopen_n, memory_order_relaxed), atomic_load_explicit(&g_arch_hit_unopen_ns, memory_order_relaxed),
+        atomic_load_explicit(&g_arch_hit_dir_n, memory_order_relaxed), atomic_load_explicit(&g_arch_hit_dir_ns, memory_order_relaxed),
+    };
+    uint64_t d[28]; for (int i = 0; i < 28; i++) d[i] = v[i] - p[i];
+    char by_path[160] = "";
+    if (d[22] || d[24] || d[26])
+        snprintf(by_path, sizeof by_path, "; archive hits by path: lookupArchives %llu / %.1f ms, direct unopened %llu / %.1f ms, direct %llu / %.1f ms",
+                 (unsigned long long)d[22], d[23] / 1e6, (unsigned long long)d[24], d[25] / 1e6, (unsigned long long)d[26], d[27] / 1e6);
+    snprintf(o, n, "on the submit thread pipelines %.1f ms, shader libraries %.1f ms, predictions %llu / %.1f ms (builds admitted %llu); all threads: archive lookups found %llu / %.1f ms, found none %llu / %.1f ms%s, "
              "specializations %llu / %.1f ms, bases compiled %llu / %.1f ms; draws with a hybrid pipeline %llu (%llu pulling pipelines made, %llu misses with no pulling base ready); background builds kicked %llu, done %llu, made by the draw %llu, in flight %llu; base lookups handed to the background %llu (found %llu, %.1f ms)",
-             d[0] / 1e6, d[1] / 1e6, (unsigned long long)d[10], d[11] / 1e6, (unsigned long long)d[18], (unsigned long long)d[2], d[3] / 1e6, (unsigned long long)d[4], d[5] / 1e6, (unsigned long long)d[6], d[7] / 1e6,
+             d[0] / 1e6, d[1] / 1e6, (unsigned long long)d[10], d[11] / 1e6, (unsigned long long)d[18], (unsigned long long)d[2], d[3] / 1e6, (unsigned long long)d[4], d[5] / 1e6, by_path, (unsigned long long)d[6], d[7] / 1e6,
              (unsigned long long)d[8], d[9] / 1e6, (unsigned long long)d[12], (unsigned long long)d[13], (unsigned long long)d[17], (unsigned long long)d[14], (unsigned long long)d[15], (unsigned long long)d[16], (unsigned long long)(v[14] - v[15] - v[16]),
              (unsigned long long)d[19], (unsigned long long)d[20], d[21] / 1e6);
     memcpy(p, v, sizeof p);
@@ -25653,7 +25705,7 @@ static void sd_finish(void) {
         int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
         if (t->depth == 1) [g_enc setDepthStoreAction:sa]; else if (t->depth == 2) [g_enc setStencilStoreAction:sa]; else [g_enc setColorStoreAction:sa atIndex:(NSUInteger)t->idx];
-        if (t->depth == 0 && t->wrote) fb_snap_invalidate(t->ser);   // a closed pass that wrote this color target makes any pre-pass snapshot stale (Mario Tennis Fever #4058)
+        if (t->wrote) fb_snap_invalidate(t->ser);   // a closed pass that wrote this color or depth/stencil target makes any pre-pass snapshot stale (Mario Tennis Fever #4058, Kirby #4115)
         if (!dead && t->fam_tex) {
             fam_mark_valid((__bridge id<MTLTexture>)t->fam_tex);
             if (t->depth) fb_pool_note_depth_write((__bridge id<MTLTexture>)t->fam_tex);
@@ -27370,6 +27422,7 @@ static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser
                 enc_b_copy_texture(bl, base, (NSUInteger)sl, (NSUInteger)lv, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), e->snap, 0, 0, MTLOriginMake(0, 0, 0));
                 if (rect_on) g_fbd_bytes += (uint64_t)w * h * bpp;
             }
+            e->bar = g_fb_bar; e->sub = g_sub_serial;   // rp_flush() above closed any preceding pass and may have invalidated this serial before the fresh copy landed
             fb_pass_sync();
         }
         if (rect_on && !sparse) {
@@ -29901,15 +29954,17 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
 // Read marks in a probe frame without changing its picture (DM_NVN_POOL_MARK_SPLIT, default 1; docs/reference/shaders.md, "Read marks changed the picture of probe frames").
 // On Apple GPUs a fragment function with a device/texture store and no [[early_fragment_tests]] writes and tests depth as interpolated position.z instead of rasterizer depth (~1% of pixels
 // off by 1+ ULP, breaking EQUAL passes). A probe frame's draw whose marks would hit that path (pm_depth_late) draws with the unmarked steady pipeline, then issues a non-writing marking
-// draw of the same geometry (dm_pool_mark compiled in, zero colour write mask, no blend/a2c/atest/logic, no depth/stencil test or write, no occlusion counting) without mutating S or
-// recording/predicting synthetic marking pipelines.
-static unsigned long long g_pm_split_draws, g_pm_split_skipped;
+// draw of the same geometry (dm_pool_mark compiled in, zero colour write mask, no blend/a2c/atest/logic, no depth/stencil test or write, no occlusion counting) without mutating S.
+// Marking pipelines record their R rows (demand_record / pso_record / pso_user_record) so prewarm covers them and arch_sweep keeps their archive files; cold or unresident bases build
+// off the submit thread on pp_bg_queue while skipping that probe frame's marking draw (#4145).
+static unsigned long long g_pm_split_draws, g_pm_split_skipped, g_pm_split_deferred;
 static id<MTLDepthStencilState> pm_nop_dss(void) {
     static id<MTLDepthStencilState> s; static id<MTLDevice> dev;
     if (!s || dev != g_dev) { dev = g_dev; s = [g_dev newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]]; }
     return s;
 }
-static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t vbuf_bias) {
+static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t vbuf_bias, int *deferred) {
+    if (deferred) *deferred = 0;
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!vs || !fs) return nil;
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
@@ -29917,31 +29972,78 @@ static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull, uint32_t
     k.chmask = 0; k.blend_en = 0; memset(k.blend, 0, sizeof k.blend);
     k.a2c = 0; k.atest = 0; k.logic = 0; k.early_read_only = 0; k.pool_mark_off = 0;
     pso_key_norm(&k, 0);
-    if (use_pull) {
-        if (!pull_conversion(vs, &k)) return nil;   // a hybrid_get stand-in already ran with dm_pool_mark_off = false
-        __unsafe_unretained id<MTLRenderPipelineState> h = hm_get_id(&g_pso_hy, &k);
-        if (h) return h;
-        if (hm_get_id(&g_pso_pull_fail, &k)) return nil;
-        MTLRenderPipelineDescriptor *d = pso_desc_pull(&k, vs, fs);
-        NSError *e = nil; id<MTLRenderPipelineState> ps = d ? pso_build(d, pso_off(&k, fs, 0), &e) : nil;
-        if (!ps) { hm_put_id(&g_pso_pull_fail, &k, NSNull.null); return nil; }
-        hm_put_id(&g_pso_hy, &k, ps);
-        return hm_get_id(&g_pso_hy, &k);
+    if (use_pull && !pull_conversion(vs, &k)) {   // a hybrid_get stand-in already ran with dm_pool_mark_off = false
+        if (deferred) *deferred = 1;
+        return nil;
     }
-    __unsafe_unretained id<MTLRenderPipelineState> c = hm_get_id(&g_pso, &k);
+    nvn_hmap *cache = use_pull ? &g_pso_hy : &g_pso;
+    nvn_hmap *fail = use_pull ? &g_pso_pull_fail : &g_pso_fail;
+    __unsafe_unretained id<MTLRenderPipelineState> c = hm_get_id(cache, &k);
     if (c) return c;
-    if (hm_get_id(&g_pso_fail, &k)) return nil;
-    NSError *e = nil;
-    id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, fs, nil, 0), pso_off(&k, fs, 0), &e);
-    if (!ps) { hm_put_id(&g_pso_fail, &k, NSNull.null); return nil; }
-    hm_put_id(&g_pso, &k, ps);
-    return hm_get_id(&g_pso, &k);
+    if (hm_get_id(fail, &k)) return nil;
+    uint64_t bt = bp_now();
+    id<MTLRenderPipelineState> ps = nil;
+    int st = pso_pend_try(&k, &ps);
+    if (st == 1) {
+        demand_record(&k, vs, fs);
+        if (deferred) *deferred = 1;
+        g_bp_pso_ns += bp_now() - bt;
+        return nil;
+    }
+    if (st == 2) {
+        if (ps) {
+            g_pp_taken++;
+            hm_put_id(cache, &k, ps);
+            if (use_pull) g_hy_made++;
+            pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, shex);
+            pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex);
+        } else {
+            hm_put_id(fail, &k, NSNull.null);
+        }
+        g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+        return ps ? hm_get_id(cache, &k) : nil;
+    }
+    MTLRenderPipelineDescriptor *d = use_pull ? pso_desc_pull(&k, vs, fs) : pso_desc(&k, vs, fs, nil, 0);
+    if (!d) {
+        hm_put_id(fail, &k, NSNull.null);
+        g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+        return nil;
+    }
+    uint64_t off = pso_off(&k, fs, 0);
+    // Specialize immediately only when the Metal 4 base is already resident in g_pbase (shared base or after g_pp slot reclamation),
+    // avoiding archive lookups, archive misses, and compilation on the submit thread.
+    pso4_init();
+    if (g_comp4 && ![d.label isEqualToString:PSO_WHOLE] && pso_desc_formats_valid(d, NULL, NULL)) {
+        pbase_key bk; pbase_key_of(d, off, &bk);
+        os_unfair_lock_lock(&g_pbase_lock);
+        int have_base = hm_get_id(&g_pbase, &bk) != nil;
+        os_unfair_lock_unlock(&g_pbase_lock);
+        if (have_base) {
+            NSError *e = nil;
+            ps = pso_build_ex(d, off, &e, 0);
+            if (ps) {
+                hm_put_id(cache, &k, ps);
+                if (use_pull) g_hy_made++;
+                pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, shex);
+                pso_record("R\t%s\n", shex); pso_user_record("R\t%s\n", shex);
+                g_bp_pso_n++; g_bp_pso_ns += bp_now() - bt;
+                return hm_get_id(cache, &k);
+            }
+        }
+    }
+    demand_record(&k, vs, fs);
+    (void)pso_pend_demand_d(&k, d, fs);
+    if (deferred) *deferred = 1;
+    g_pm_split_deferred++;
+    g_bp_pso_ns += bp_now() - bt;
+    return nil;
 }
 static void pm_mark_draw(__unsafe_unretained id en, NvProg *pr, int use_pull, uint32_t vbuf_bias, MTLPrimitiveType mp, int prim, const p_draw *dw,
                          const p_draw_idx *di, const trst_ent *tr, uint64_t mdx, __unsafe_unretained id<MTLRenderPipelineState> ps) {
-    __unsafe_unretained id<MTLRenderPipelineState> mps = pm_mark_pso(pr, use_pull, vbuf_bias);
+    int deferred = 0;
+    __unsafe_unretained id<MTLRenderPipelineState> mps = pm_mark_pso(pr, use_pull, vbuf_bias, &deferred);
     if (!mps) {
-        if (!use_pull && !g_pm_split_skipped++)
+        if (!deferred && !g_pm_split_skipped++)
             MLOG("pool read marks: no marking pipeline for vertex %s fragment %s: this draw's reads are not marked in this probe frame",
                  pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
         return;
@@ -31030,7 +31132,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         for (size_t y = 0; y < hb; y++) linear_copy_row(dst + y * row, t->mem, t->L.size, (y0 + y) * srow + x0, wb);
         return;
     }
-    if (!mr && (tex_from_storage(t) || (DM_GAME_TEX_DIRTY_UPLOAD && t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
+    if (!mr && (tex_from_storage(t) || (t->mem && nvn_ft_written(t)))) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     // A guest thread can live indefinitely without draining its outer pool: release readback temporaries here, after the GPU and CPU copies finish.
     // Finding: docs/reference/memory.md, GPU readback without an autorelease pool.
     @autoreleasepool {
