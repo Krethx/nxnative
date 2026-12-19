@@ -870,7 +870,13 @@ VK(vkGetPhysicalDeviceImageFormatProperties2, VkResult, VkPhysicalDevice pd, con
 VK(vkGetImageSparseMemoryRequirements, void, VkDevice d, VkImage i, uint32_t *n, VkSparseImageMemoryRequirements *r) { (void)d; (void)i; (void)r; *n = 0; }
 
 // ---------- Surface ----------
-static VkExtent2D surf_ext(void) { return dm_opmode() ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720}; }
+static VkExtent2D surf_ext(void) {
+    // Match Switch 2 VI: 1080p handheld, the selected TV tier when docked.
+    // A smaller Vulkan surface clips content drawn in the VI coordinates.
+    int w, h;
+    if (dm_sdk_ounce() && dm_vi_docked_res(&w, &h)) return (VkExtent2D){w, h};
+    return (dm_opmode() || dm_sdk_ounce()) ? (VkExtent2D){1920, 1080} : (VkExtent2D){1280, 720};
+}
 VK(vkCreateViSurfaceNN, VkResult, VkInstance i, const VkViSurfaceCreateInfoNN *ci, const VkAllocationCallbacks *a, VkSurfaceKHR *out) {
     (void)i; (void)a; VkSurfaceKHR s = zalloc(sizeof *s); s->win = ci->window; *out = s;
     VLOG("CreateViSurfaceNN window %p", ci->window); return VK_SUCCESS;
@@ -879,7 +885,7 @@ VK(vkDestroySurfaceKHR, void, VkInstance i, VkSurfaceKHR s, const VkAllocationCa
 VK(vkGetPhysicalDeviceSurfaceSupportKHR, VkResult, VkPhysicalDevice pd, uint32_t fam, VkSurfaceKHR s, VkBool32 *ok) { (void)pd; (void)s; *ok = fam == 0; return VK_SUCCESS; }
 VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
     (void)pd; (void)s; memset(c, 0, sizeof *c);
-    c->minImageCount = 2; c->maxImageCount = 4; c->currentExtent = surf_ext(); c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){1920, 1080};
+    c->minImageCount = 2; c->maxImageCount = 4; c->currentExtent = surf_ext(); c->minImageExtent = (VkExtent2D){1, 1}; c->maxImageExtent = (VkExtent2D){umax(1920, c->currentExtent.width), umax(1080, c->currentExtent.height)};
     // INHERIT as well: Super Mario Galaxy creates its swapchain with preTransform INHERIT and asserts when the surface does not list it (transforms are ignored here)
     c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR; c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
@@ -905,10 +911,15 @@ VK(vkGetPhysicalDeviceSurfaceFormats2KHR, VkResult, VkPhysicalDevice pd, const V
     if (f) for (uint32_t i = 0; i < *n; i++) f[i].surfaceFormat = formats[i];
     return result;
 }
+static const VkPresentModeKHR surface_present_modes[] = {
+    VK_PRESENT_MODE_FIFO_KHR,
+    VK_PRESENT_MODE_MAILBOX_KHR,
+};
 VK(vkGetPhysicalDeviceSurfacePresentModesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkPresentModeKHR *m) {
-    (void)pd; (void)s; if (!m) { *n = 1; return VK_SUCCESS; }
-    if (!*n) return VK_INCOMPLETE;
-    *n = 1; m[0] = VK_PRESENT_MODE_FIFO_KHR; return VK_SUCCESS;
+    (void)pd; (void)s;
+    const uint32_t k = sizeof surface_present_modes / sizeof *surface_present_modes;
+    if (!m) { *n = k; return VK_SUCCESS; }
+    uint32_t c = umin(*n, k); memcpy(m, surface_present_modes, c * sizeof *m); *n = c; return c < k ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 // ---------- Device and queue ----------
@@ -4386,8 +4397,9 @@ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
     int crop[4]; dm_vi_layer_crop(crop);   // the vi layer crop (hle_vi.c): Super Mario Galaxy shows the top-left 1280x720 of its 1920x1080 swapchain in handheld mode
     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
         VkSwapchainKHR sc = pi->pSwapchains[i]; uint32_t k = pi->pImageIndices[i];
-        int fit = crop[2] > 0 && crop[3] > 0 && k < sc->n && (uint32_t)(crop[0] + crop[2]) <= sc->img[k]->w && (uint32_t)(crop[1] + crop[3]) <= sc->img[k]->h;
-        if (k < sc->n) {
+        uint32_t n = umin(sc->n, (uint32_t)(sizeof sc->img / sizeof *sc->img));
+        int fit = crop[2] > 0 && crop[3] > 0 && k < n && (uint32_t)(crop[0] + crop[2]) <= sc->img[k]->w && (uint32_t)(crop[1] + crop[3]) <= sc->img[k]->h;
+        if (k < n) {
             uint64_t tk = mtl_present_ext(sc->img[k]->serial, 1.0 / mtl_fps_target(), (__bridge void *)g_ev, v, fit ? crop : NULL, 0);   // top row first
             pthread_mutex_lock(&sc->mu);
             sc->ticket[k] = tk;
