@@ -93,7 +93,7 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.HOST_CONSTANTS['dm_rop_fc'], (221, 0x80000000))   # dmsh_abi.h DMSH_BLEND_ROUND_FC: BLEND_FC_DYNAMIC in the pair archive so hybrid stand-ins serve every ROP state
             self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
             self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
-            self.assertEqual(po.HOST_CONSTANTS['dm_sb_fits'], (223, True))   # dmsh_abi.h DMSH_SB_FITS_FC: true in the pair/compute archive for eligible c[0] storage shaders (nvn_mtl.m pre_fn, warm_task)
+            self.assertEqual(po.HOST_CONSTANTS['dm_sb_fits'], (223, 0xFFFFFFFF))   # dmsh_abi.h DMSH_SB_FITS_FC: all-fit bitmask in the pair/compute archive for eligible storage shaders (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
@@ -223,7 +223,7 @@ class Plan(unittest.TestCase):
         specs = {s['label']: s['constant_values'] for s in j['function_descriptors']['specialized_function_descriptors']}
         want_sb = [
             {'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.BORDER_FC}, 'value_type': 'ConstantBool', 'value': {'data': True}},
-            {'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.SB_FITS_FC}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.SB_FITS_FC}, 'value_type': 'ConstantUInt', 'value': {'data': 0xFFFFFFFF}},
         ]
         self.assertEqual(specs['pull_bp.main0.host'], want_sb)
         self.assertEqual(specs['ks_b.main0.host'], want_sb)
@@ -1295,6 +1295,38 @@ class Build(BuildCase):
         self.assertEqual(len(self.calls), 1)
         self.assertTrue((self.out / 'applegpu_g18p.mtl4a').is_file())
         self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v\tc\n')
+
+    def test_render_and_compute_batches_report_separate_counts_atomically(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(3)]
+        computes = [('k_b', f'main{i}') for i in range(po.COMPUTE_BATCH * 2 + 1)]
+        (self.lib / 'k_b.metallib').write_bytes(metallib([(f'main{i}', False) for i in range(len(computes))]))
+        runner, _ = self.batched_runner()
+        out = io.StringIO()
+        args = ['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work),
+                '--batch-size', '2', '--jobs', '4', '--os-min', '27.0']
+        with mock.patch.object(po, 'plan', return_value=(bases, [], {})), \
+             mock.patch.object(po, 'plan_compute', return_value=(computes, {})), mock.patch.object(po.subprocess, 'run', runner), \
+             mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
+            self.assertEqual(po.main(args), 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(all(ln.count('pso_offline:') <= 1 for ln in lines), lines)
+        self.assertIn('pso_offline: applegpu_g18p: render batch 1/2: 2 bases, compiling or checking cache', lines)
+        self.assertIn('pso_offline: applegpu_g18p: render batch 2/2: ready (compiled)', lines)
+        for i, count in ((1, po.COMPUTE_BATCH), (2, po.COMPUTE_BATCH), (3, 1)):
+            self.assertIn(f'pso_offline: applegpu_g18p: compute batch {i}/3: {count} compute pipelines, compiling or checking cache', lines)
+            self.assertIn(f'pso_offline: applegpu_g18p: compute batch {i}/3: ready (compiled)', lines)
+        self.assertIn('pso_offline: applegpu_g18p: merging 5 batches', lines)
+        # Verify _say serializes concurrent workers even when write() yields mid-call.
+        chunks = []
+        class YieldingStream:
+            def write(self, s):
+                chunks.append(s[:10]); po.time.sleep(0.001); chunks.append(s[10:]); return len(s)
+            def flush(self): pass
+        with contextlib.redirect_stdout(YieldingStream()):
+            with po.concurrent.futures.ThreadPoolExecutor(4) as pool:
+                list(pool.map(lambda i: po._say(f'pso_offline: g18p: compute batch {i}/8: ready (compiled)'), range(1, 9)))
+        self.assertEqual(sorted(''.join(chunks).splitlines()),
+                         [f'pso_offline: g18p: compute batch {i}/8: ready (compiled)' for i in range(1, 9)])
 
     def test_only_changed_batch_is_recompiled(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]

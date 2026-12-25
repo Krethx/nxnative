@@ -31,6 +31,7 @@
 #define DMSH_C0_SSBO_TS 0x670            // NVN2 task stage storage buffer table: Mario Kart World's task shaders read c0 0x670 and 0x680, and the game binds their buffers at slots 0 and 1
 #define DMSH_C0_SSBO_MS 0x770            // NVN2 mesh stage storage buffer table: its mesh shaders read c0 0x770, 0x780, 0x790 and 0x7b0, and it binds slots from 0
 #define DMSH_MESH_DRAW_SLOT 29           // a task or object function's buffer: the draw's {count, first} workgroups, NVN's DrawMeshTasksIndirect record (dmsh_meshstage.py, nvn_geometry.inc mtk_encode)
+#define DMSH_PVM_DRAW_SLOT 12            // pre-Apple10 LDTRAM mesh fallback: draw descriptor dm_pv_draw (dmsh_pvm.py, nvn_pv_mesh.inc), beside the pulling layout at slot 16
 #define DMSH_MESH_GRID 1024              // Metal's limit of threadgroups in a mesh grid: a mesh shader with no task shader is drawn by an object function launching blocks of this many (dmsh_meshstage.py)
 #define DMSH_MESH_PAYLOAD_MAX 16384      // Metal's limit of an object function's payload: a task shader's larger payload goes through a device buffer (dmsh_meshstage.py payload_spill)
 #define DMSH_MESH_SPILL_SLOT 11          // that buffer, at this index of the object and vertex (mesh) tables: word 0 its slice count, then one slice of the payload's words rounded to 4 per task workgroup (nvn_geometry.inc mtk_encode)
@@ -131,7 +132,9 @@
 #define DMSH_KIND_TEX_POOL "tex_pool"    // the game's texture pool, indexed by the handle's texture ID (a handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
 #define DMSH_KIND_TEX_QUERY "tex_query"  // registered texture view metadata, indexed by the 20-bit texture ID of a dynamic TXQ
 #define DMSH_TEX_QUERY_MEMBER "nvn_texture_query"
-#define DMSH_TEX_QUERY_WORDS 6           // u32 bound, then per ID: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
+#define DMSH_KIND_TEX_META "tex_meta"    // registered texture view metadata for one c[2] texture/image slot of an untyped static TXQ
+#define DMSH_TEX_META_PREFIX "nvn_texq_"
+#define DMSH_TEX_QUERY_WORDS 6           // u32 bound (tex_query only), then per ID or slot: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
 #define DMSH_KIND_SAMP_POOL "samp_pool"  // the sampler pool, indexed by the handle's sampler ID
 #define DMSH_KIND_IMG_POOL "img_pool"    // the image pool, indexed by the handle's image ID (an image handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
 #define DMSH_KIND_TEX_HTAB "tex_htab"    // a table the host builds of the handles in uniform slot reg from byte off, element k = the handle at off + 8k (nvn_mtl.m htab_gpu), laid out as a pool: elem = the element type
@@ -161,13 +164,18 @@
 #define DMSH_RT_IMAGE_SLOTS 8
 #define DMSH_RT_MEMBERSHIP 24
 
-// Raw global memory: the translator reserves that table as a storage buffer under this constant buffer slot, which no game has (Ryujinx GlobalToStorage.GmemMapCbSlot), finds the pool
-// holding an address by a binary search over the table's starts and accesses the address plus the pool's delta through a physical storage buffer pointer
+// Raw global memory: the translator reserves that table as a storage buffer under this constant buffer slot, which no game has (Ryujinx GlobalToStorage.GmemMapCbSlot),
+// finds the pool holding an address through a unified 2-level (1 MiB L1 / 4 KiB L2, 128-bit {delta, hi|(map_idx<<48)} leaves) directory appended after the entries (falling back
+// to a 4-level 9+9+9+9 radix directory when pool VA span exceeds 1 TiB), and accesses the address plus the pool's delta through a physical storage buffer pointer (or a 16 KiB zero bank on a read miss)
 #define DMSH_GMEM_MAP_CB_SLOT 0xFF
 #define DMSH_GMEM_MAP_LOG2 14
 #define DMSH_GMEM_MAP_ENTRIES 16384      // entries of the table (GlobalToStorage.GmemMapLog2 = 14), sorted by start: entry 0 is empty (start 0, end 0) and unused entries start at ~0
-#define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then a 32-bit lookup hint and the byte span if the range fits in one 4 GiB window (0 otherwise)
-#define DMSH_GMEM_HINT_SHIFT 22          // the hint in entry (chunk & (entries - 1)) names the entry that holds all of this 4 MiB guest chunk: chunk in the high bits, entry index in the low 14, 0 = none. Tagged, so a colliding chunk searches
+#define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then reserved word and byte span if the range fits in one 4 GiB window (0 otherwise)
+// Unified raw global memory header appended at word 131072 (entries * 8; nvn_gmem_map.h, nvn_mtl.m gmem_map_ex):
+// 12 uint32 words (48 B): [0..1]=zero_bank GPU addr, [2..3]=l1_base (1 MiB-aligned), [4..5]=l1_span (l1_ncells << 20, or 0 on wide-VA radix fallback),
+// [6]=l1_word_off, [7..8]=l2_gpu_addr (16 B-aligned), [9]=radix_word_off (0 on normal <=1 TiB L1/L2 path, else L0 root word offset of the 4-level 512-way radix fallback covering 0..256 TiB), [10..11]=reserved
+#define DMSH_GMEM_HDR_WORD 131072
+#define DMSH_GMEM_HDR_WORDS 12
 // Where such a store or atomic lands is known only when the GPU runs it, so each one also sets the bit of its table entry in a write log, reserved under the same slot at offset 1
 // (Ryujinx GlobalToStorage.GmemLogCbOffset): a bitmap of the entries of the table bound beside it, bit i in 32-bit word i / 32. The host learns the pools from it
 #define DMSH_KIND_GMEM_LOG "gmem_log"    // that write log: the host gives each draw or dispatch its own, cleared (nvn_mtl.m gml_take)
@@ -249,6 +257,10 @@
 #define DMSH_TYPED_LOGIC_FC 233
 #define DMSH_TYPED_DUAL_FC 234
 #define DMSH_TYPED_DEPTH_FC 235
+// Wide-VA (> 1 TiB pool span) 4-level radix fallback function constant (bool, raw global memory shaders with dmsh_raw_find, dmsh_rewrite.py raw_noinline):
+// false (default, and when undefined) dead-strips the 4-level radix tree at Metal pipeline compile time so all normal <= 1 TiB games compile only the compact 2-level L1/L2 lookup;
+// true enables the 4-level radix fallback when nvn_gmem_plan sets plan.need_radix = 1 (nvn_mtl.m FN_OFF_GMEM_WIDE, g_gmem_need_radix).
+#define DMSH_GMEM_WIDE_FC 236
 // Compute shared memory past Metal's limit (dm/gfx/tools/dmsh_rewrite.py tg_spill): a kernel whose threadgroup arrays exceed DMSH_TG_MAX bytes takes them from a device buffer at this compute
 // buffer index, one slice of the reflection's tg_spill bytes per workgroup, at the workgroup's index in the whole grid (nvn_mtl.m dispatch binds a slice for every workgroup of the dispatch)
 #define DMSH_TG_SLOT 30
